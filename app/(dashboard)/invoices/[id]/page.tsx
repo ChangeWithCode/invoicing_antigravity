@@ -5,11 +5,14 @@ import { notFound } from 'next/navigation'
 
 export default async function InvoiceDetailsPage({ params }: { params: Promise<{ id: string }> }) {
     const { id } = await params
-    const invoice = await getInvoice(id)
+    const invoiceResult = await getInvoice(id)
 
-    if (!invoice) {
+    if (!invoiceResult.success || !invoiceResult.data) {
+        console.error('Failed to fetch invoice:', invoiceResult.success ? 'not found' : invoiceResult.error)
         notFound()
     }
+
+    const invoice = invoiceResult.data
 
     return (
         <div className="space-y-8">

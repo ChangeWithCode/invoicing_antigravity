@@ -8,8 +8,9 @@ export interface Invoice {
     created_at: string
     client?: {
         name: string
-        email: string
-        address: string
+        email: string | null
+        address: string | null
+        currency: string
     }
     items?: InvoiceItem[]
 }

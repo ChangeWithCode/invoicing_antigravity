@@ -2,82 +2,128 @@
 
 import { createClient } from '@/utils/supabase/server'
 import { revalidatePath } from 'next/cache'
-import { CreateTaskInput, UpdateTaskInput } from '@/types/project'
+import { TaskRepository } from '@/lib/db/repositories/task.repository'
+import { createTaskSchema, updateTaskSchema } from '@/lib/validations/project.schema'
+import { logger } from '@/lib/logger'
+import { ValidationError, success, failure, Result, getErrorMessage } from '@/lib/errors'
+import { cache, cacheKeys } from '@/lib/db/cache'
+import { CACHE_TTL, SUCCESS_MESSAGES } from '@/lib/constants'
+import { Task } from '@/types/project'
 
-export async function getTasks(projectId: string) {
-    const supabase = await createClient()
-    const { data, error } = await supabase
-        .from('tasks')
-        .select('*')
-        .eq('project_id', projectId)
-        .order('created_at', { ascending: false })
-
-    if (error) {
-        throw new Error(error.message)
-    }
-
-    return data
-}
-
-export async function createTaskAction(input: CreateTaskInput) {
-    const supabase = await createClient()
-
-    // If rate is not provided, fetch project rate
-    if (input.rate === undefined) {
-        const { data: project } = await supabase
-            .from('projects')
-            .select('hourly_rate')
-            .eq('id', input.project_id)
-            .single()
-
-        if (project) {
-            input.rate = project.hourly_rate
+export async function getTasks(projectId: string): Promise<Result<Task[]>> {
+    try {
+        // Check cache first
+        const cached = cache.get<Task[]>(cacheKeys.tasks.byProject(projectId))
+        if (cached) {
+            logger.debug('Returning cached tasks', { projectId })
+            return success(cached)
         }
-    }
 
-    const { error } = await supabase.from('tasks').insert(input)
+        const supabase = await createClient()
+        const repository = new TaskRepository(supabase)
+        const tasks = await repository.findByProjectId(projectId)
 
-    if (error) {
-        throw new Error(error.message)
-    }
+        // Cache the results
+        cache.set(cacheKeys.tasks.byProject(projectId), tasks, CACHE_TTL.SHORT)
 
-    revalidatePath(`/projects/${input.project_id}`)
-}
-
-export async function updateTaskAction(input: UpdateTaskInput) {
-    const supabase = await createClient()
-    const { id, ...updates } = input
-
-    const { error } = await supabase
-        .from('tasks')
-        .update(updates)
-        .eq('id', id)
-
-    if (error) {
-        throw new Error(error.message)
-    }
-
-    // We need to know the project_id to revalidate the correct page
-    // Ideally we pass it in input, or we fetch it. 
-    // For now, let's assume the caller will trigger a refresh or we revalidate the project page if we knew it.
-    // A simple way is to fetch the task first to get project_id, but that's an extra query.
-    // Or we can just revalidatePath('/projects/[id]') if we had the ID.
-    // Let's rely on the client to refresh or revalidate all projects pages.
-    // Actually, better to fetch project_id if not in input.
-
-    if (input.project_id) {
-        revalidatePath(`/projects/${input.project_id}`)
+        logger.info('Fetched tasks successfully', { projectId, count: tasks.length })
+        return success(tasks)
+    } catch (error) {
+        logger.error('Failed to fetch tasks', error, { projectId })
+        return failure(error as Error)
     }
 }
 
-export async function deleteTaskAction(id: string, projectId: string) {
-    const supabase = await createClient()
+export async function createTaskAction(input: unknown): Promise<Result<{ message: string }>> {
+    try {
+        // Validate input
+        const validatedInput = createTaskSchema.parse(input)
 
-    const { error } = await supabase.from('tasks').delete().eq('id', id)
+        const supabase = await createClient()
 
-    if (error) {
-        throw new Error(error.message)
+        // If rate is not provided, fetch project rate
+        let taskRate = validatedInput.rate
+        if (taskRate === undefined) {
+            const { data: project } = await supabase
+                .from('projects')
+                .select('hourly_rate')
+                .eq('id', validatedInput.project_id)
+                .single()
+
+            if (project?.hourly_rate) {
+                taskRate = project.hourly_rate
+            }
+        }
+
+        const repository = new TaskRepository(supabase)
+        const task = await repository.create({
+            ...validatedInput,
+            rate: taskRate ?? null,
+        })
+
+        // Invalidate cache
+        cache.delete(cacheKeys.tasks.byProject(validatedInput.project_id))
+
+        // Revalidate paths
+        revalidatePath(`/projects/${validatedInput.project_id}`)
+
+        logger.info('Task created successfully', { taskId: task.id, projectId: validatedInput.project_id })
+        return success({ message: SUCCESS_MESSAGES.TASK_CREATED })
+    } catch (error) {
+        if (error instanceof ValidationError) {
+            logger.warn('Task validation failed', { error: getErrorMessage(error) })
+            return failure(error)
+        }
+        logger.error('Failed to create task', error)
+        return failure(error as Error)
     }
-
-    revalidatePath(`/projects/${projectId}`)
 }
+
+export async function updateTaskAction(input: unknown): Promise<Result<{ message: string }>> {
+    try {
+        // Validate input
+        const validatedInput = updateTaskSchema.parse(input)
+        const { id, ...updates } = validatedInput
+
+        const supabase = await createClient()
+        const repository = new TaskRepository(supabase)
+        await repository.update(id, updates)
+
+        // If project_id is in the input, invalidate cache and revalidate
+        if (validatedInput.project_id) {
+            cache.delete(cacheKeys.tasks.byProject(validatedInput.project_id))
+            revalidatePath(`/projects/${validatedInput.project_id}`)
+        }
+
+        logger.info('Task updated successfully', { taskId: id })
+        return success({ message: SUCCESS_MESSAGES.TASK_UPDATED })
+    } catch (error) {
+        if (error instanceof ValidationError) {
+            logger.warn('Task update validation failed', { error: getErrorMessage(error) })
+            return failure(error)
+        }
+        logger.error('Failed to update task', error)
+        return failure(error as Error)
+    }
+}
+
+export async function deleteTaskAction(id: string, projectId: string): Promise<Result<{ message: string }>> {
+    try {
+        const supabase = await createClient()
+        const repository = new TaskRepository(supabase)
+        await repository.delete(id)
+
+        // Invalidate cache
+        cache.delete(cacheKeys.tasks.byProject(projectId))
+
+        // Revalidate paths
+        revalidatePath(`/projects/${projectId}`)
+
+        logger.info('Task deleted successfully', { taskId: id, projectId })
+        return success({ message: SUCCESS_MESSAGES.TASK_DELETED })
+    } catch (error) {
+        logger.error('Failed to delete task', error)
+        return failure(error as Error)
+    }
+}
+

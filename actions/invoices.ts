@@ -2,178 +2,248 @@
 
 import { createClient } from '@/utils/supabase/server'
 import { revalidatePath, revalidateTag } from 'next/cache'
-import { CreateInvoiceInput, UpdateInvoiceInput, CreateInvoiceItemInput } from '@/types/invoice'
+import { InvoiceRepository } from '@/lib/db/repositories/invoice.repository'
+import { createInvoiceSchema, updateInvoiceStatusSchema, createInvoiceItemSchema } from '@/lib/validations/invoice.schema'
+import { logger } from '@/lib/logger'
+import { ValidationError, success, failure, Result, getErrorMessage } from '@/lib/errors'
+import { cache, cacheKeys } from '@/lib/db/cache'
+import { CACHE_TTL, SUCCESS_MESSAGES } from '@/lib/constants'
 
-export async function getInvoices() {
-    const supabase = await createClient()
-    const { data, error } = await supabase
-        .from('invoices')
-        .select('*, client:clients(name)')
-        .order('created_at', { ascending: false })
-
-    if (error) {
-        throw new Error(error.message)
+interface Invoice {
+    id: string
+    client_id: string
+    issue_date: string
+    due_date: string | null
+    status: 'draft' | 'sent' | 'paid'
+    total_amount: number
+    created_at: string
+    client?: {
+        name: string
+        email: string | null
+        address: string | null
+        currency: string
     }
-
-    return data
+    items?: InvoiceItem[]
 }
 
-export async function getInvoice(id: string) {
-    const supabase = await createClient()
-    const { data, error } = await supabase
-        .from('invoices')
-        .select('*, client:clients(*), items:invoice_items(*)')
-        .eq('id', id)
-        .single()
-
-    if (error) {
-        throw new Error(error.message)
-    }
-
-    return data
+interface InvoiceItem {
+    id: string
+    invoice_id: string
+    description: string
+    quantity: number
+    unit_price: number
+    amount: number
+    created_at: string
 }
 
-export async function createInvoiceAction(input: CreateInvoiceInput) {
-    const supabase = await createClient()
-
-    // 1. Create Invoice
-    const { data: invoice, error: invoiceError } = await supabase
-        .from('invoices')
-        .insert({
-            client_id: input.client_id,
-            issue_date: input.issue_date,
-            due_date: input.due_date,
-            status: input.status || 'draft',
-            total_amount: 0 // Will calculate later
-        })
-        .select()
-        .single()
-
-    if (invoiceError) {
-        throw new Error(invoiceError.message)
-    }
-
-    // 2. Create Items if any
-    if (input.items && input.items.length > 0) {
-        const itemsToInsert = input.items.map(item => ({
-            invoice_id: invoice.id,
-            description: item.description,
-            quantity: item.quantity,
-            unit_price: item.unit_price,
-            amount: item.quantity * item.unit_price
-        }))
-
-        const { error: itemsError } = await supabase
-            .from('invoice_items')
-            .insert(itemsToInsert)
-
-        if (itemsError) {
-            throw new Error(itemsError.message)
+export async function getInvoices(): Promise<Result<Invoice[]>> {
+    try {
+        // Check cache first
+        const cached = cache.get<Invoice[]>(cacheKeys.invoices.all())
+        if (cached) {
+            logger.debug('Returning cached invoices')
+            return success(cached)
         }
 
-        // 3. Update Total Amount
-        const total = itemsToInsert.reduce((sum, item) => sum + item.amount, 0)
-        await supabase
-            .from('invoices')
-            .update({ total_amount: total })
-            .eq('id', invoice.id)
-    }
+        const supabase = await createClient()
+        const repository = new InvoiceRepository(supabase)
+        const invoices = await repository.findAllWithClient()
 
-    revalidatePath('/invoices')
-    revalidateTag('invoices')
-    return invoice.id
+        // Cache the results
+        cache.set(cacheKeys.invoices.all(), invoices, CACHE_TTL.MEDIUM)
+
+        logger.info('Fetched invoices successfully', { count: invoices.length })
+        return success(invoices)
+    } catch (error) {
+        logger.error('Failed to fetch invoices', error)
+        return failure(error as Error)
+    }
 }
 
-export async function updateInvoiceStatusAction(id: string, status: 'draft' | 'sent' | 'paid') {
-    const supabase = await createClient()
-    const { error } = await supabase
-        .from('invoices')
-        .update({ status })
-        .eq('id', id)
+export async function getInvoice(id: string): Promise<Result<Invoice | null>> {
+    try {
+        // Check cache first
+        const cached = cache.get<Invoice>(cacheKeys.invoices.byId(id))
+        if (cached) {
+            logger.debug('Returning cached invoice', { invoiceId: id })
+            return success(cached)
+        }
 
-    if (error) {
-        throw new Error(error.message)
+        const supabase = await createClient()
+        const repository = new InvoiceRepository(supabase)
+        const invoice = await repository.findByIdWithDetails(id)
+
+        if (invoice) {
+            // Cache the result
+            cache.set(cacheKeys.invoices.byId(id), invoice, CACHE_TTL.MEDIUM)
+        }
+
+        logger.info('Fetched invoice successfully', { invoiceId: id })
+        return success(invoice)
+    } catch (error) {
+        logger.error('Failed to fetch invoice', error, { invoiceId: id })
+        return failure(error as Error)
     }
-
-    revalidatePath('/invoices')
-    revalidatePath(`/invoices/${id}`)
-    revalidateTag('invoices')
-    revalidateTag(`invoice-${id}`)
 }
 
-export async function deleteInvoiceAction(id: string) {
-    const supabase = await createClient()
+export async function createInvoiceAction(input: unknown): Promise<Result<{ id: string; message: string }>> {
+    try {
+        // Validate input
+        const validatedInput = createInvoiceSchema.parse(input)
 
-    // Delete items first (cascade should handle this usually, but good to be explicit if needed, 
-    // though here we rely on cascade or just delete invoice)
-    const { error } = await supabase.from('invoices').delete().eq('id', id)
+        const supabase = await createClient()
+        const repository = new InvoiceRepository(supabase)
 
-    if (error) {
-        throw new Error(error.message)
+        // Create invoice with items
+        const invoice = await repository.createWithItems(
+            {
+                client_id: validatedInput.client_id,
+                issue_date: validatedInput.issue_date,
+                due_date: validatedInput.due_date ?? null,
+                status: validatedInput.status || 'draft',
+            },
+            validatedInput.items || []
+        )
+
+        // Invalidate cache
+        cache.delete(cacheKeys.invoices.all())
+
+        // Revalidate paths
+        revalidatePath('/invoices')
+
+        logger.info('Invoice created successfully', { invoiceId: invoice.id })
+        return success({ id: invoice.id, message: SUCCESS_MESSAGES.INVOICE_CREATED })
+    } catch (error) {
+        if (error instanceof ValidationError) {
+            logger.warn('Invoice validation failed', { error: getErrorMessage(error) })
+            return failure(error)
+        }
+        logger.error('Failed to create invoice', error)
+        return failure(error as Error)
     }
-
-    revalidatePath('/invoices')
-    revalidateTag('invoices')
 }
 
-export async function addInvoiceItemAction(input: CreateInvoiceItemInput) {
-    const supabase = await createClient()
-    const amount = input.quantity * input.unit_price
+export async function updateInvoiceStatusAction(id: string, status: 'draft' | 'sent' | 'paid'): Promise<Result<{ message: string }>> {
+    try {
+        // Validate input
+        const validatedInput = updateInvoiceStatusSchema.parse({ id, status })
 
-    const { error } = await supabase.from('invoice_items').insert({
-        ...input,
-        amount
-    })
+        const supabase = await createClient()
+        const repository = new InvoiceRepository(supabase)
+        await repository.update(validatedInput.id, { status: validatedInput.status })
 
-    if (error) {
-        throw new Error(error.message)
+        // Invalidate cache
+        cache.delete(cacheKeys.invoices.all())
+        cache.delete(cacheKeys.invoices.byId(id))
+
+        // Revalidate paths
+        revalidatePath('/invoices')
+        revalidatePath(`/invoices/${id}`)
+
+        logger.info('Invoice status updated successfully', { invoiceId: id, status })
+        return success({ message: SUCCESS_MESSAGES.INVOICE_UPDATED })
+    } catch (error) {
+        if (error instanceof ValidationError) {
+            logger.warn('Invoice status update validation failed', { error: getErrorMessage(error) })
+            return failure(error)
+        }
+        logger.error('Failed to update invoice status', error)
+        return failure(error as Error)
     }
-
-    // Recalculate invoice total
-    // This is a bit naive, ideally we do this in a DB trigger or a stored procedure transaction
-    // But for now, let's fetch all items and sum them
-    const { data: items } = await supabase
-        .from('invoice_items')
-        .select('amount')
-        .eq('invoice_id', input.invoice_id)
-
-    if (items) {
-        const total = items.reduce((sum, item) => sum + item.amount, 0)
-        await supabase
-            .from('invoices')
-            .update({ total_amount: total })
-            .eq('id', input.invoice_id)
-    }
-
-    revalidatePath(`/invoices/${input.invoice_id}`)
-    revalidateTag('invoices')
-    revalidateTag(`invoice-${input.invoice_id}`)
 }
 
-export async function deleteInvoiceItemAction(id: string, invoiceId: string) {
-    const supabase = await createClient()
+export async function deleteInvoiceAction(id: string): Promise<Result<{ message: string }>> {
+    try {
+        const supabase = await createClient()
+        const repository = new InvoiceRepository(supabase)
+        await repository.delete(id)
 
-    const { error } = await supabase.from('invoice_items').delete().eq('id', id)
+        // Invalidate cache
+        cache.deletePattern('invoices:')
 
-    if (error) {
-        throw new Error(error.message)
+        // Revalidate paths
+        revalidatePath('/invoices')
+
+        logger.info('Invoice deleted successfully', { invoiceId: id })
+        return success({ message: SUCCESS_MESSAGES.INVOICE_DELETED })
+    } catch (error) {
+        logger.error('Failed to delete invoice', error)
+        return failure(error as Error)
     }
-
-    // Recalculate invoice total
-    const { data: items } = await supabase
-        .from('invoice_items')
-        .select('amount')
-        .eq('invoice_id', invoiceId)
-
-    if (items) {
-        const total = items.reduce((sum, item) => sum + item.amount, 0)
-        await supabase
-            .from('invoices')
-            .update({ total_amount: total })
-            .eq('id', invoiceId)
-    }
-
-    revalidatePath(`/invoices/${invoiceId}`)
-    revalidateTag('invoices')
-    revalidateTag(`invoice-${invoiceId}`)
 }
+
+export async function addInvoiceItemAction(input: unknown): Promise<Result<{ message: string }>> {
+    try {
+        // Validate input
+        const validatedInput = createInvoiceItemSchema.parse(input)
+        const amount = validatedInput.quantity * validatedInput.unit_price
+
+        const supabase = await createClient()
+
+        // Insert item
+        const { error } = await supabase.from('invoice_items').insert({
+            ...validatedInput,
+            amount
+        })
+
+        if (error) {
+            logger.error('Error adding invoice item', error)
+            throw new Error('Failed to add invoice item')
+        }
+
+        // Recalculate invoice total
+        const repository = new InvoiceRepository(supabase)
+        await repository.recalculateTotal(validatedInput.invoice_id)
+
+        // Invalidate cache
+        cache.delete(cacheKeys.invoices.all())
+        cache.delete(cacheKeys.invoices.byId(validatedInput.invoice_id))
+
+        // Revalidate paths
+        revalidatePath(`/invoices/${validatedInput.invoice_id}`)
+        revalidatePath('/invoices')
+
+        logger.info('Invoice item added successfully', { invoiceId: validatedInput.invoice_id })
+        return success({ message: 'Item added successfully' })
+    } catch (error) {
+        if (error instanceof ValidationError) {
+            logger.warn('Invoice item validation failed', { error: getErrorMessage(error) })
+            return failure(error)
+        }
+        logger.error('Failed to add invoice item', error)
+        return failure(error as Error)
+    }
+}
+
+export async function deleteInvoiceItemAction(id: string, invoiceId: string): Promise<Result<{ message: string }>> {
+    try {
+        const supabase = await createClient()
+
+        // Delete item
+        const { error } = await supabase.from('invoice_items').delete().eq('id', id)
+
+        if (error) {
+            logger.error('Error deleting invoice item', error)
+            throw new Error('Failed to delete invoice item')
+        }
+
+        // Recalculate invoice total
+        const repository = new InvoiceRepository(supabase)
+        await repository.recalculateTotal(invoiceId)
+
+        // Invalidate cache
+        cache.delete(cacheKeys.invoices.all())
+        cache.delete(cacheKeys.invoices.byId(invoiceId))
+
+        // Revalidate paths
+        revalidatePath(`/invoices/${invoiceId}`)
+        revalidatePath('/invoices')
+
+        logger.info('Invoice item deleted successfully', { itemId: id, invoiceId })
+        return success({ message: 'Item deleted successfully' })
+    } catch (error) {
+        logger.error('Failed to delete invoice item', error)
+        return failure(error as Error)
+    }
+}
+
